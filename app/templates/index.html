@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Edge TTS Web</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>Text → Speech (MP3)</h1>
+    <form method="post" action="/synthesize" class="card" enctype="multipart/form-data">
+      <label for="preset">Preset</label>
+      <select id="preset" name="preset">
+        <option value="default" selected>Default</option>
+        <option value="storytelling">Storytelling (slow, deeper)</option>
+      </select>
+
+      <label for="voice">Voice</label>
+      <select id="voice" name="voice">
+        {% for v in voices %}
+          <option value="{{ v.Name }}">{{ v.ShortName }} ({{ v.Locale }} · {{ v.Gender }})</option>
+        {% endfor %}
+      </select>
+
+      <div class="grid">
+        <div>
+          <label for="rateSlider">Rate <span id="rateVal" class="badge">0%</span></label>
+          <input id="rateSlider" type="range" min="-50" max="50" step="1" value="0" />
+          <input id="rate" name="rate" type="hidden" value="+0%" />
+        </div>
+        <div>
+          <label for="pitchSlider">Pitch <span id="pitchVal" class="badge">0 Hz</span></label>
+          <input id="pitchSlider" type="range" min="-20" max="20" step="1" value="0" />
+          <input id="pitch" name="pitch" type="hidden" value="+0Hz" />
+        </div>
+        <div>
+          <label for="volumeSlider">Volume <span id="volumeVal" class="badge">0%</span></label>
+          <input id="volumeSlider" type="range" min="-50" max="50" step="1" value="0" />
+          <input id="volume" name="volume" type="hidden" value="+0%" />
+        </div>
+      </div>
+
+      <label for="text">Text <span id="textStats" class="badge" style="display: none;"></span></label>
+      <textarea id="text" name="text" rows="6" placeholder="Type or paste text..."></textarea>
+      
+      <div class="file-upload-section">
+        <label for="fileUpload">Or Upload Document</label>
+        <div class="file-upload-container">
+          <input type="file" id="fileUpload" name="file" accept=".pdf,.txt" style="display: none;">
+          <button type="button" id="fileUploadBtn" class="file-upload-btn">
+            📄 Choose PDF or TXT File
+          </button>
+          <span id="fileName" class="file-name"></span>
+        </div>
+        <div class="file-info" id="fileInfo" style="display: none;">
+          <span class="file-size"></span>
+          <span class="file-pages"></span>
+        </div>
+      </div>
+
+      <button type="submit" id="submitBtn">
+        <span id="btnText">Convert to MP3</span>
+        <span id="btnLoader" class="loader" style="display: none;"></span>
+      </button>
+    </form>
+
+    <!-- Progress Section -->
+    <div id="progressSection" class="card" style="display: none;">
+      <h2>Converting Text to Speech</h2>
+      <div class="progress-container">
+        <div class="progress-bar">
+          <div id="progressFill" class="progress-fill"></div>
+        </div>
+        <div class="progress-info">
+          <span id="progressText">Initializing...</span>
+          <span id="timeEstimate" class="time-estimate"></span>
+        </div>
+      </div>
+    </div>
+
+    {% if request.query_params.get('file') %}
+      {% set fname = request.query_params.get('file') %}
+      <section class="card result">
+        <h2>Result</h2>
+        <audio controls src="/download/{{ fname }}"></audio>
+        <div class="actions">
+          <a class="btn" href="/download/{{ fname }}" download>Download MP3</a>
+        </div>
+      </section>
+    {% endif %}
+
+    
+  </main>
+  <script>
+    const rateSlider = document.getElementById('rateSlider');
+    const pitchSlider = document.getElementById('pitchSlider');
+    const volumeSlider = document.getElementById('volumeSlider');
+    const rateHidden = document.getElementById('rate');
+    const pitchHidden = document.getElementById('pitch');
+    const volumeHidden = document.getElementById('volume');
+    const rateVal = document.getElementById('rateVal');
+    const pitchVal = document.getElementById('pitchVal');
+    const volumeVal = document.getElementById('volumeVal');
+
+    function signed(v) { return (v >= 0 ? '+' : '') + v; }
+
+    function syncRate() {
+      const v = parseInt(rateSlider.value, 10);
+      rateVal.textContent = v + '%';
+      rateHidden.value = signed(v) + '%';
+    }
+    function syncPitch() {
+      const v = parseInt(pitchSlider.value, 10);
+      pitchVal.textContent = v + ' Hz';
+      pitchHidden.value = signed(v) + 'Hz';
+    }
+    function syncVolume() {
+      const v = parseInt(volumeSlider.value, 10);
+      volumeVal.textContent = v + '%';
+      volumeHidden.value = signed(v) + '%';
+    }
+
+    rateSlider.addEventListener('input', syncRate);
+    pitchSlider.addEventListener('input', syncPitch);
+    volumeSlider.addEventListener('input', syncVolume);
+
+    // Initialize on load
+    syncRate();
+    syncPitch();
+    syncVolume();
+
+    // Progress tracking and form submission
+    const form = document.querySelector('form');
+    const submitBtn = document.getElementById('submitBtn');
+    const progressSection = document.getElementById('progressSection');
+    const progressFill = document.getElementById('progressFill');
+    const progressText = document.getElementById('progressText');
+    const timeEstimate = document.getElementById('timeEstimate');
+    const textArea = document.getElementById('text');
+    const textStats = document.getElementById('textStats');
+    const fileUpload = document.getElementById('fileUpload');
+    const fileUploadBtn = document.getElementById('fileUploadBtn');
+    const fileName = document.getElementById('fileName');
+    const fileInfo = document.getElementById('fileInfo');
+
+    // Time estimation based on text length
+    function estimateTime(text) {
+      const wordsPerMinute = 150; // Average reading speed
+      const wordCount = text.trim().split(/\s+/).length;
+      const estimatedMinutes = wordCount / wordsPerMinute;
+      const estimatedSeconds = Math.max(estimatedMinutes * 60, 3); // Minimum 3 seconds
+      return Math.round(estimatedSeconds);
+    }
+
+    // Update time estimate and text stats as user types
+    textArea.addEventListener('input', function() {
+      const text = this.value;
+      if (text.trim()) {
+        const wordCount = text.trim().split(/\s+/).length;
+        const charCount = text.length;
+        const estimatedTime = estimateTime(text);
+        
+        // Update text stats badge
+        textStats.textContent = `${wordCount} words • ${charCount} chars • ~${estimatedTime}s`;
+        textStats.style.display = 'inline-block';
+        
+        // Update time estimate in progress section (if visible)
+        if (timeEstimate) {
+          timeEstimate.textContent = `~${estimatedTime}s estimated`;
+        }
+      } else {
+        textStats.style.display = 'none';
+        if (timeEstimate) {
+          timeEstimate.textContent = '';
+        }
+      }
+    });
+
+    // Progress simulation
+    function simulateProgress(estimatedTime) {
+      let progress = 0;
+      const interval = 100; // Update every 100ms
+      const increment = (interval / (estimatedTime * 1000)) * 100;
+      
+      const progressInterval = setInterval(() => {
+        progress += increment;
+        if (progress >= 100) {
+          progress = 100;
+          clearInterval(progressInterval);
+          progressText.textContent = 'Processing complete!';
+        } else if (progress < 20) {
+          progressText.textContent = 'Initializing...';
+        } else if (progress < 40) {
+          progressText.textContent = 'Connecting to TTS service...';
+        } else if (progress < 60) {
+          progressText.textContent = 'Generating audio...';
+        } else if (progress < 80) {
+          progressText.textContent = 'Processing audio...';
+        } else {
+          progressText.textContent = 'Finalizing...';
+        }
+        
+        progressFill.style.width = progress + '%';
+      }, interval);
+      
+      return progressInterval;
+    }
+
+    // File upload handling
+    fileUploadBtn.addEventListener('click', () => fileUpload.click());
+    
+    fileUpload.addEventListener('change', function(e) {
+      const file = e.target.files[0];
+      if (file) {
+        fileName.textContent = file.name;
+        fileInfo.style.display = 'flex';
+        fileInfo.querySelector('.file-size').textContent = `${(file.size / 1024 / 1024).toFixed(2)} MB`;
+        
+        // Clear text area when file is selected
+        textArea.value = '';
+        textStats.style.display = 'none';
+        
+        // Show file type specific info
+        if (file.type === 'application/pdf') {
+          fileInfo.querySelector('.file-pages').textContent = 'PDF Document';
+        } else if (file.type === 'text/plain') {
+          fileInfo.querySelector('.file-pages').textContent = 'Text Document';
+        }
+        
+        // Show warning for large files
+        if (file.size > 5 * 1024 * 1024) { // 5MB
+          showLongDocWarning(file);
+        }
+      }
+    });
+
+    // Show warning for long documents
+    function showLongDocWarning(file) {
+      const warning = document.createElement('div');
+      warning.className = 'long-doc-warning';
+      warning.innerHTML = `
+        ⚠️ Large Document Detected (${(file.size / 1024 / 1024).toFixed(1)} MB)
+        <br>This may take 10-30 minutes to process. Audio will be optimized for long-form content.
+      `;
+      
+      const existingWarning = document.querySelector('.long-doc-warning');
+      if (existingWarning) {
+        existingWarning.remove();
+      }
+      
+      fileInfo.parentNode.insertBefore(warning, fileInfo.nextSibling);
+    }
+
+    // Enhanced progress simulation for long documents
+    function simulateLongDocProgress(estimatedTime, isLongDoc = false) {
+      let progress = 0;
+      const interval = 200; // Slower updates for long docs
+      const increment = (interval / (estimatedTime * 1000)) * 100;
+      
+      const progressInterval = setInterval(() => {
+        progress += increment;
+        if (progress >= 100) {
+          progress = 100;
+          clearInterval(progressInterval);
+          progressText.textContent = 'Processing complete!';
+        } else if (progress < 10) {
+          progressText.textContent = 'Initializing...';
+        } else if (progress < 25) {
+          progressText.textContent = isLongDoc ? 'Extracting text from document...' : 'Connecting to TTS service...';
+        } else if (progress < 50) {
+          progressText.textContent = isLongDoc ? 'Processing large document...' : 'Generating audio...';
+        } else if (progress < 75) {
+          progressText.textContent = isLongDoc ? 'Optimizing for long-form audio...' : 'Processing audio...';
+        } else if (progress < 90) {
+          progressText.textContent = isLongDoc ? 'Finalizing long audio file...' : 'Finalizing...';
+        } else {
+          progressText.textContent = 'Almost done...';
+        }
+        
+        progressFill.style.width = progress + '%';
+      }, interval);
+      
+      return progressInterval;
+    }
+
+    // Form submission with progress tracking
+    form.addEventListener('submit', function(e) {
+      const text = textArea.value.trim();
+      const file = fileUpload.files[0];
+      
+      if (!text && !file) {
+        e.preventDefault();
+        alert('Please enter some text or upload a file to convert.');
+        return;
+      }
+
+      // Disable form and show progress
+      submitBtn.disabled = true;
+      progressSection.style.display = 'block';
+      
+      // Scroll to progress section
+      progressSection.scrollIntoView({ behavior: 'smooth' });
+      
+      // Calculate estimated time
+      let estimatedTime;
+      let isLongDoc = false;
+      
+      if (file) {
+        // Estimate based on file size (rough calculation)
+        const estimatedWords = Math.max(file.size / 10, 1000); // Rough estimate
+        estimatedTime = Math.max(estimateTime(' '.repeat(estimatedWords)), 60); // Minimum 1 minute for files
+        isLongDoc = file.size > 1024 * 1024; // 1MB
+      } else {
+        estimatedTime = estimateTime(text);
+        isLongDoc = text.length > 5000; // 5000+ characters
+      }
+      
+      timeEstimate.textContent = `~${Math.round(estimatedTime / 60)}m ${estimatedTime % 60}s estimated`;
+      simulateLongDocProgress(estimatedTime, isLongDoc);
+      
+      // Allow form to submit normally
+      // The progress will continue until the page reloads with the result
+    });
+
+    // (YouTube transcript and queue functionality removed as requested)
+  </script>
+</body>
+</html>
+
+
