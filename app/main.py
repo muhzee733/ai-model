@@ -135,19 +135,19 @@ def get_optimized_settings_for_long_doc(text_length: int) -> Dict[str, str]:
     """Get optimized TTS settings for long documents."""
     if text_length > 10000:  # Very long document
         return {
-            "rate": "-20%",  # Slower for better comprehension
+            "rate": "+0%",  # Normal speed
             "pitch": "-10Hz",  # Lower pitch as requested
             "volume": "+0%"
         }
     elif text_length > 5000:  # Long document
         return {
-            "rate": "-15%",
+            "rate": "+0%",  # Normal speed
             "pitch": "-8Hz",
             "volume": "+0%"
         }
     else:  # Regular document
         return {
-            "rate": "-10%",
+            "rate": "+0%",  # Normal speed
             "pitch": "-5Hz",
             "volume": "+0%"
         }
