@@ -9,19 +9,46 @@
 <body>
   <main class="container">
     <h1>Text → Speech (MP3)</h1>
-    <form method="post" action="/synthesize" class="card" enctype="multipart/form-data">
+    
+    <form method="post" action="/synthesize" class="card" id="ttsForm" enctype="multipart/form-data">
+      
+      <!-- Voice Selection & Settings -->
+      <div class="step-header">
+        <span class="step-number">Step 1</span>
+        <h2>Voice Selection & Settings</h2>
+      </div>
+      
       <label for="preset">Preset</label>
       <select id="preset" name="preset">
         <option value="default" selected>Default</option>
         <option value="storytelling">Storytelling (slow, deeper)</option>
       </select>
 
-      <label for="voice">Voice</label>
-      <select id="voice" name="voice">
+      <label>Voice <span class="badge">{{ voices|length }} Female English voices available</span></label>
+      <input type="hidden" id="selectedVoice" name="voice" value="{{ voices[0].Name }}">
+      <div id="voiceGrid" class="voice-grid">
         {% for v in voices %}
-          <option value="{{ v.Name }}">{{ v.ShortName }} ({{ v.Locale }} · {{ v.Gender }})</option>
+          <div class="voice-card" data-voice="{{ v.Name }}" data-locale="{{ v.Locale }}">
+            <div class="voice-card-header">
+              <span class="voice-name">{{ v.ShortName }}</span>
+              <span class="voice-badge">{{ v.Gender }}</span>
+            </div>
+            <div class="voice-card-body">
+              <div class="voice-locale">{{ v.Locale }}</div>
+              <button type="button" class="voice-preview-btn" data-voice="{{ v.Name }}" title="Preview this voice">
+                🔊 Preview
+              </button>
+            </div>
+          </div>
         {% endfor %}
-      </select>
+      </div>
+      
+      <div id="previewContainer" style="display: none; margin-top: 12px;">
+        <audio id="previewAudio" controls style="width: 100%;"></audio>
+        <div style="margin-top: 8px; font-size: 12px; color: var(--muted);">
+          Playing preview of "<span id="previewVoiceName"></span>"
+        </div>
+      </div>
 
       <div class="grid">
         <div>
@@ -60,7 +87,7 @@
       </div>
 
       <button type="submit" id="submitBtn">
-        <span id="btnText">Convert to MP3</span>
+        <span id="btnText">🎬 Convert Text → MP3</span>
         <span id="btnLoader" class="loader" style="display: none;"></span>
       </button>
     </form>
@@ -143,6 +170,12 @@
     const fileUploadBtn = document.getElementById('fileUploadBtn');
     const fileName = document.getElementById('fileName');
     const fileInfo = document.getElementById('fileInfo');
+    const selectedVoiceInput = document.getElementById('selectedVoice');
+    const voiceCards = document.querySelectorAll('.voice-card');
+    const previewBtns = document.querySelectorAll('.voice-preview-btn');
+    const previewContainer = document.getElementById('previewContainer');
+    const previewAudio = document.getElementById('previewAudio');
+    const previewVoiceName = document.getElementById('previewVoiceName');
 
     // Time estimation based on text length
     function estimateTime(text) {
@@ -288,12 +321,6 @@
     form.addEventListener('submit', function(e) {
       const text = textArea.value.trim();
       const file = fileUpload.files[0];
-      
-      if (!text && !file) {
-        e.preventDefault();
-        alert('Please enter some text or upload a file to convert.');
-        return;
-      }
 
       // Disable form and show progress
       submitBtn.disabled = true;
@@ -323,7 +350,87 @@
       // The progress will continue until the page reloads with the result
     });
 
-    // (YouTube transcript and queue functionality removed as requested)
+    // Voice selection functionality
+    voiceCards.forEach(card => {
+      card.addEventListener('click', function(e) {
+        // Don't select if clicking preview button
+        if (e.target.classList.contains('voice-preview-btn')) {
+          return;
+        }
+        
+        // Remove previous selection
+        voiceCards.forEach(c => c.classList.remove('selected'));
+        
+        // Mark current card as selected
+        this.classList.add('selected');
+        
+        // Update hidden input
+        const voiceName = this.dataset.voice;
+        selectedVoiceInput.value = voiceName;
+      });
+    });
+    
+    // Select first voice by default (en-GB-SoniaNeural)
+    if (voiceCards.length > 0) {
+      voiceCards[0].classList.add('selected');
+      const firstVoiceName = voiceCards[0].dataset.voice;
+      selectedVoiceInput.value = firstVoiceName;
+    }
+    
+    // Voice preview functionality
+    let currentlyPreviewing = null;
+    
+    previewBtns.forEach(btn => {
+      btn.addEventListener('click', function(e) {
+        e.stopPropagation(); // Prevent card selection
+        const voiceName = this.dataset.voice;
+        const card = this.closest('.voice-card');
+        const voiceLabel = card.querySelector('.voice-name').textContent;
+        
+        if (currentlyPreviewing === voiceName) {
+          // Stop current preview
+          previewAudio.pause();
+          previewContainer.style.display = 'none';
+          this.textContent = '🔊 Preview';
+          currentlyPreviewing = null;
+          return;
+        }
+        
+        // Stop previous preview if any
+        if (currentlyPreviewing) {
+          const prevBtn = document.querySelector(`.voice-preview-btn[data-voice="${currentlyPreviewing}"]`);
+          if (prevBtn) prevBtn.textContent = '🔊 Preview';
+        }
+        
+        // Show preview container
+        previewContainer.style.display = 'block';
+        previewVoiceName.textContent = voiceLabel;
+        this.textContent = '⏹ Stop';
+        currentlyPreviewing = voiceName;
+        
+        // Generate preview URL
+        const previewUrl = `/preview/${encodeURIComponent(voiceName)}`;
+        
+        // Update audio source and play
+        previewAudio.src = previewUrl;
+        previewAudio.play();
+        
+        // Reset button when audio ends
+        previewAudio.addEventListener('ended', function() {
+          this.textContent = '🔊 Preview';
+          currentlyPreviewing = null;
+        }.bind(this), { once: true });
+        
+        // Handle errors
+        previewAudio.addEventListener('error', function() {
+          alert('Failed to load preview. Please try again.');
+          previewContainer.style.display = 'none';
+          this.textContent = '🔊 Preview';
+          currentlyPreviewing = null;
+        }.bind(this), { once: true });
+      });
+    });
+
   </script>
 </body>
 </html>

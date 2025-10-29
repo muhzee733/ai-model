@@ -7,12 +7,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import List, Optional, Dict, Any
 
-from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, File, Depends
+from fastapi import FastAPI, Form, HTTPException, Request, UploadFile, File
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import PyPDF2
 from io import BytesIO
+# from starlette.middleware.timeout import TimeoutMiddleware  # Not available in current Starlette version
 
 
 # Ensure local package is importable when running without installation
@@ -39,6 +40,9 @@ templates_dir = BASE_DIR / "templates"
 app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 templates = Jinja2Templates(directory=str(templates_dir))
 
+# Timeout middleware not available in current Starlette version
+# app.add_middleware(TimeoutMiddleware, timeout=7200.0)
+
 
 @app.on_event("startup")
 async def startup_event():
@@ -58,8 +62,12 @@ async def get_voices_cached() -> List[dict]:
         return _voices_cache
 
     vm = await VoicesManager.create()
-    # Filter to English voices only based on Locale like en-US, en-GB, etc.
-    english_voices = [v for v in vm.voices if str(v.get("Locale", "")).lower().startswith("en")]
+    # Filter to English FEMALE voices only
+    english_female_voices = [
+        v for v in vm.voices 
+        if str(v.get("Locale", "")).lower().startswith("en") 
+        and str(v.get("Gender", "")).lower() == "female"
+    ]
     # Use a simple subset of fields for rendering
     voices = [
         {
@@ -68,10 +76,15 @@ async def get_voices_cached() -> List[dict]:
             "Gender": v.get("Gender"),
             "Locale": v.get("Locale"),
         }
-        for v in english_voices
+        for v in english_female_voices
     ]
     # Sort by Locale then ShortName for a cleaner list
     voices.sort(key=lambda x: (str(x.get("Locale")), str(x.get("ShortName"))))
+    
+    # Sort to put en-GB-SoniaNeural first as default
+    default_voice_name = "en-GB-SoniaNeural"
+    voices = sorted(voices, key=lambda x: (x.get("Name") != default_voice_name, str(x.get("Locale")), str(x.get("ShortName"))))
+    
     _voices_cache = voices
     _voices_cache_ts = now
     return voices
@@ -129,6 +142,18 @@ def chunk_text(text: str, max_chunk_size: int = 5000) -> List[str]:
         chunks.append(" ".join(current_chunk))
     
     return chunks
+
+
+def calculate_chunk_size(text_length: int) -> int:
+    """Calculate optimal chunk size based on text length."""
+    if text_length > 500000:  # Very very long (100+ minutes)
+        return 10000  # Larger chunks for efficiency
+    elif text_length > 200000:  # Very long (40-100 minutes)
+        return 8000
+    elif text_length > 100000:  # Long (20-40 minutes)
+        return 6000
+    else:  # Regular long documents
+        return 5000
 
 
 def get_optimized_settings_for_long_doc(text_length: int) -> Dict[str, str]:
@@ -196,7 +221,7 @@ async def index(request: Request) -> HTMLResponse:
 async def synthesize(
     request: Request,
     text: str = Form(""),
-    voice: str = Form("en-US-AriaNeural"),
+    voice: str = Form("en-GB-SoniaNeural"),
     rate: str = Form("+0%"),
     volume: str = Form("+0%"),
     pitch: str = Form("+0Hz"),
@@ -255,28 +280,79 @@ async def synthesize(
         if volume == "+0%":
             volume = "+0%"
 
-    # For very long documents, chunk the text
-    if len(extracted_text) > 10000:
-        chunks = chunk_text(extracted_text, max_chunk_size=8000)
+    # For long documents, chunk the text
+    text_length = len(extracted_text)
+    if text_length > 10000:
+        # Calculate optimal chunk size based on document length
+        chunk_size = calculate_chunk_size(text_length)
+        print(f"Processing long document: {text_length} chars, using chunk size: {chunk_size}")
+        
+        chunks = chunk_text(extracted_text, max_chunk_size=chunk_size)
         out_path = generate_filename(prefix="long-doc")
+        
+        total_chunks = len(chunks)
+        print(f"Total chunks to process: {total_chunks}")
         
         # Process chunks and combine audio files
         temp_files = []
         try:
             for i, chunk in enumerate(chunks):
+                print(f"Processing chunk {i+1}/{total_chunks} ({len(chunk)} chars)")
                 chunk_path = generate_filename(prefix=f"chunk-{i}")
-                communicate = edge_tts.Communicate(chunk, voice, rate=rate, volume=volume, pitch=pitch)
-                await communicate.save(str(chunk_path))
-                temp_files.append(chunk_path)
+                
+                # Use asyncio with timeout to prevent hanging
+                try:
+                    communicate = edge_tts.Communicate(chunk, voice, rate=rate, volume=volume, pitch=pitch)
+                    await asyncio.wait_for(
+                        communicate.save(str(chunk_path)),
+                        timeout=300  # 5 minute timeout per chunk
+                    )
+                    temp_files.append(chunk_path)
+                    print(f"Completed chunk {i+1}/{total_chunks}")
+                except asyncio.TimeoutError:
+                    print(f"Timeout on chunk {i+1}, trying with smaller chunk...")
+                    # Try with smaller chunk if timeout occurs
+                    smaller_chunks = chunk_text(chunk, max_chunk_size=chunk_size // 2)
+                    for j, smaller_chunk in enumerate(smaller_chunks):
+                        try:
+                            sub_chunk_path = generate_filename(prefix=f"chunk-{i}-{j}")
+                            communicate = edge_tts.Communicate(smaller_chunk, voice, rate=rate, volume=volume, pitch=pitch)
+                            await asyncio.wait_for(
+                                communicate.save(str(sub_chunk_path)),
+                                timeout=180  # 3 minute timeout for smaller chunks
+                            )
+                            temp_files.append(sub_chunk_path)
+                        except Exception as sub_error:
+                            print(f"Error processing sub-chunk {j}: {sub_error}")
+                            # Continue with next sub-chunk
+                            continue
+            
+            if not temp_files:
+                raise HTTPException(status_code=500, detail="No chunks were successfully processed. The document may be too large or contain invalid data.")
+            
+            print(f"Starting to combine {len(temp_files)} audio chunks...")
             
             # Combine audio files (simple concatenation for now)
-            # Note: For production, you might want to use a proper audio library like pydub
             with open(out_path, 'wb') as outfile:
-                for temp_file in temp_files:
-                    with open(temp_file, 'rb') as infile:
-                        outfile.write(infile.read())
-                    temp_file.unlink()  # Clean up temp file
+                for idx, temp_file in enumerate(temp_files):
+                    print(f"Combining chunk {idx+1}/{len(temp_files)}")
+                    try:
+                        with open(temp_file, 'rb') as infile:
+                            outfile.write(infile.read())
+                        temp_file.unlink()  # Clean up temp file
+                    except Exception as e:
+                        print(f"Warning: Could not combine chunk {idx}: {e}")
             
+            print(f"Long document synthesis completed: {out_path}")
+            
+        except asyncio.TimeoutError as exc:
+            # Clean up temp files on error
+            for temp_file in temp_files:
+                try:
+                    temp_file.unlink()
+                except:
+                    pass
+            raise HTTPException(status_code=500, detail=f"Timeout processing long document. Please try with a shorter text or contact support.")
         except Exception as exc:
             # Clean up temp files on error
             for temp_file in temp_files:
@@ -284,6 +360,7 @@ async def synthesize(
                     temp_file.unlink()
                 except:
                     pass
+            print(f"Error during long document synthesis: {exc}")
             raise HTTPException(status_code=500, detail=f"Long document synthesis failed: {exc}")
     else:
         # Regular processing for shorter documents
@@ -313,45 +390,31 @@ async def download(filename: str):
     )
 
 
-def _fetch_transcript_items_with_fallbacks(video_id: str) -> List[Dict[str, Any]]:
-    """Try to fetch English transcript with multiple fallbacks, raising helpful errors."""
-    # Simple retry loop for transient parsing/network issues
-    last_exc: Optional[Exception] = None
-    for _ in range(3):
-        try:
-            transcript_list = YouTubeTranscriptApi.list_transcripts(video_id)
-            # Try human English
-            try:
-                t = transcript_list.find_transcript(["en"])  # type: ignore[assignment]
-                return t.fetch()  # type: ignore[no-any-return]
-            except NoTranscriptFound:
-                pass
-            # Try auto-generated English
-            try:
-                t = transcript_list.find_generated_transcript(["en"])  # type: ignore[assignment]
-                return t.fetch()  # type: ignore[no-any-return]
-            except NoTranscriptFound:
-                pass
-            # Try translating available transcript to EN
-            try:
-                t = transcript_list.find_manually_created_transcript(transcript_list._translation_languages).translate("en")  # type: ignore[attr-defined]
-                return t.fetch()  # type: ignore[no-any-return]
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                raise NoTranscriptFound(video_id)
-        except (NoTranscriptFound, TranscriptsDisabled) as e:
-            raise e
-        except Exception as exc:  # noqa: BLE001
-            # Likely parsing/network error (e.g., "no element found")
-            last_exc = exc
-            # brief delay without importing time: use a small busy wait via asyncio loop
-            try:
-                loop = asyncio.get_event_loop()
-                loop.run_until_complete(asyncio.sleep(0.2))
-            except RuntimeError:
-                pass
-    # After retries, surface a clearer message
-    raise HTTPException(status_code=502, detail=f"YouTube response parse error or temporary block: {last_exc}")
+@app.get("/preview/{voice_name:path}")
+async def preview_voice(voice_name: str):
+    """Generate a preview audio for a specific voice."""
+    # Clean up old files first
+    await cleanup_old_files()
+    
+    # Default preview text (can be customized)
+    preview_text = "Hello! This is a preview of this voice. How do you like how it sounds?"
+    
+    # Generate filename
+    out_path = generate_filename(prefix="preview")
+    
+    try:
+        communicate = edge_tts.Communicate(preview_text, voice_name, rate="+0%", volume="+0%", pitch="+0Hz")
+        await communicate.save(str(out_path))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Preview generation failed: {exc}")
+    
+    return FileResponse(
+        path=str(out_path),
+        media_type="audio/mpeg",
+        filename="preview.mp3",
+    )
+
+
 
 
 
