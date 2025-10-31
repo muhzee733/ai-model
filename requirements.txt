@@ -6,6 +6,6 @@ certifi==2024.8.30
 typing_extensions==4.12.2
 python-multipart
 PyPDF2==3.0.1
-aiofiles==24.1.0
+aiofiles==25.1.0
 
 
